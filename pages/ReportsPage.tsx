@@ -13,11 +13,12 @@ import { TransactionService } from '../services/transactionService';
 import { PropertyService } from '../services/propertyService';
 import { LoanService } from '../services/loanService';
 import { CategoryService } from '../services/categoryService';
-import { Account, Transaction, Property, Loan, CategoryType, Category } from '../types';
+import { ServiceItemService } from '../services/serviceItemService';
+import { Account, Transaction, Property, Loan, CategoryType, Category, PropertyServiceItem } from '../types';
 import ReportDrilldownModal from '../components/ReportDrilldownModal';
 import * as XLSX from 'xlsx';
 
-type ReportTab = 'BALANCE' | 'CASHFLOW' | 'BY_PROPERTY' | 'BY_ACCOUNT' | 'EXPENSE_MATRIX';
+type ReportTab = 'BALANCE' | 'CASHFLOW' | 'BY_PROPERTY' | 'BY_ACCOUNT' | 'EXPENSE_MATRIX' | 'SERVICE_MATRIX';
 
 interface MonthlyStats {
     monthIndex: number;
@@ -67,6 +68,7 @@ const ReportsPage: React.FC = () => {
   const [properties, setProperties] = useState<Property[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [services, setServices] = useState<PropertyServiceItem[]>([]);
   
   // Filters
   const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
@@ -82,6 +84,11 @@ const ReportsPage: React.FC = () => {
   // Expense Matrix State (Multi-Select Expense Categories)
   const [selectedExpenseCategories, setSelectedExpenseCategories] = useState<string[]>([]);
 
+  // Service Matrix State
+  const [selectedServicePropCode, setSelectedServicePropCode] = useState<string>('ALL');
+  const [showOnlyUnpaidServices, setShowOnlyUnpaidServices] = useState<boolean>(false);
+  const [showInactiveServices, setShowInactiveServices] = useState<boolean>(false);
+
   // Modal State
   const [viewingMonthDetails, setViewingMonthDetails] = useState<MonthlyStats | null>(null);
 
@@ -89,18 +96,20 @@ const ReportsPage: React.FC = () => {
     const loadData = async () => {
       setLoading(true);
       try {
-        const [accData, txData, propData, loanData, catData] = await Promise.all([
+        const [accData, txData, propData, loanData, catData, servData] = await Promise.all([
           AccountService.getAll(),
           TransactionService.getAll(),
           PropertyService.getAll(),
           LoanService.getAll(),
-          CategoryService.getAll()
+          CategoryService.getAll(),
+          ServiceItemService.getAll()
         ]);
         setAccounts(accData);
         setTransactions(txData);
         setProperties(propData);
         setLoans(loanData);
         setCategories(catData || []);
+        setServices(servData || []);
 
         // Prepopulate with all existing unique expense categories from db/tx
         const initialExpenseCats = Array.from(new Set([
@@ -188,6 +197,25 @@ const ReportsPage: React.FC = () => {
           totalRow[mon.label] = m.columnTotals[idx];
         });
         totalRow['Total'] = m.grandTotal;
+        data.push(totalRow);
+      } else if (activeTab === 'SERVICE_MATRIX') {
+        const sm = calculateServiceMatrix();
+        data = sm.rows.map(row => {
+          const exportRow: any = { Servicio: row.service.name, Propiedad: row.propertyName, Codigo: row.service.code };
+          sm.months.forEach((mon, idx) => {
+            exportRow[mon.label] = row.monthlyValues[idx];
+          });
+          exportRow['Total'] = row.totalRow;
+          exportRow['Meses_Sin_Pago'] = row.unpaidCount;
+          return exportRow;
+        });
+
+        const totalRow: any = { Servicio: 'TOTAL', Propiedad: '', Codigo: '' };
+        sm.months.forEach((mon, idx) => {
+          totalRow[mon.label] = sm.columnTotals[idx];
+        });
+        totalRow['Total'] = sm.grandTotal;
+        totalRow['Meses_Sin_Pago'] = '';
         data.push(totalRow);
       }
 
@@ -422,6 +450,77 @@ const ReportsPage: React.FC = () => {
     };
   };
 
+  const getServiceMonthTransactions = (service: PropertyServiceItem, year: number, monthIndex: number) => {
+    return transactions.filter(tx => {
+      if (tx.type !== 'GASTO') return false;
+      const parts = getTxDateParts(tx.date);
+      if (!parts || parts.year !== year || (parts.month - 1) !== monthIndex) return false;
+      if (tx.serviceCode) {
+        return tx.serviceCode === service.code;
+      }
+      return Boolean(
+        service.defaultCategoryCode &&
+        tx.propertyCode === service.propertyCode &&
+        tx.categoryCode === service.defaultCategoryCode
+      );
+    });
+  };
+
+  const calculateServiceMatrix = () => {
+    const list6Months = getLast6Months();
+    const filteredServices = services
+      .filter(s => (showInactiveServices ? true : s.active !== false))
+      .filter(s => (selectedServicePropCode === 'ALL' ? true : s.propertyCode === selectedServicePropCode))
+      .map(s => {
+        const propName = properties.find(p => p.code === s.propertyCode)?.name || s.propertyCode || 'Sin propiedad';
+        return { service: s, propertyName: propName };
+      })
+      .sort((a, b) => {
+        const propCmp = a.propertyName.localeCompare(b.propertyName);
+        if (propCmp !== 0) return propCmp;
+        return a.service.name.localeCompare(b.service.name);
+      });
+
+    const allRows = filteredServices.map(({ service, propertyName }) => {
+      const monthlyTxs = list6Months.map(m => getServiceMonthTransactions(service, m.year, m.month));
+      const monthlyValues = monthlyTxs.map(txs => txs.reduce((sum, tx) => sum + Number(tx.amount), 0));
+      const totalRow = monthlyValues.reduce((a, b) => a + b, 0);
+      const unpaidCount = monthlyValues.filter(v => v <= 0).length;
+      const refMonthUnpaid = monthlyValues[monthlyValues.length - 1] <= 0;
+      const rowTxs = monthlyTxs.flat();
+
+      return {
+        service,
+        propertyName,
+        monthlyValues,
+        monthlyTxs,
+        totalRow,
+        unpaidCount,
+        refMonthUnpaid,
+        rowTxs
+      };
+    });
+
+    const rows = showOnlyUnpaidServices ? allRows.filter(r => r.unpaidCount > 0) : allRows;
+
+    const columnTotals = list6Months.map((_, colIdx) =>
+      rows.reduce((sum, row) => sum + row.monthlyValues[colIdx], 0)
+    );
+    const grandTotal = columnTotals.reduce((a, b) => a + b, 0);
+    const unpaidInRefMonthCount = allRows.filter(r => r.refMonthUnpaid).length;
+    const paidInRefMonthCount = allRows.length - unpaidInRefMonthCount;
+
+    return {
+      months: list6Months,
+      rows,
+      totalServicesCount: allRows.length,
+      unpaidInRefMonthCount,
+      paidInRefMonthCount,
+      columnTotals,
+      grandTotal
+    };
+  };
+
   if (loading) return <div className="flex justify-center items-center h-full"><div className="animate-spin rounded-full h-12 w-12 border-b-2 border-brand-600"></div></div>;
 
   const balance = calculateConsolidatedBalance();
@@ -430,6 +529,7 @@ const ReportsPage: React.FC = () => {
   const comparativeReport = calculateComparativePropertyReport();
   const accountReport = calculateAccountReport();
   const expenseMatrix = calculateExpenseMatrix();
+  const serviceMatrix = calculateServiceMatrix();
 
   return (
     <div className="space-y-6">
@@ -460,6 +560,7 @@ const ReportsPage: React.FC = () => {
                 <button onClick={() => setActiveTab('BY_PROPERTY')} className={`whitespace-nowrap px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === 'BY_PROPERTY' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}`}>Por Propiedad</button>
                 <button onClick={() => setActiveTab('BY_ACCOUNT')} className={`whitespace-nowrap px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === 'BY_ACCOUNT' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}`}>Por Cuenta</button>
                 <button onClick={() => setActiveTab('EXPENSE_MATRIX')} className={`whitespace-nowrap px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === 'EXPENSE_MATRIX' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}`}>Matriz de Gastos (6 Meses)</button>
+                <button onClick={() => setActiveTab('SERVICE_MATRIX')} className={`whitespace-nowrap px-4 py-2 rounded-md text-sm font-medium transition-colors ${activeTab === 'SERVICE_MATRIX' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-50'}`}>Matriz de Servicios (6 Meses)</button>
             </div>
         </div>
       </div>
@@ -776,6 +877,202 @@ const ReportsPage: React.FC = () => {
                     ))}
                     <td className="border-2 border-slate-400 px-4 py-3 font-mono font-extrabold text-right text-base bg-slate-200 text-slate-950">
                       {formatMoney(expenseMatrix.grandTotal)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+      
+      {activeTab === 'SERVICE_MATRIX' && (
+        <div className="space-y-6">
+          {/* Controls Panel */}
+          <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-slate-100 pb-4">
+              <div>
+                <h3 className="font-bold text-slate-700 text-base">Matriz de Pagos de Servicios (6 Meses)</h3>
+                <p className="text-xs text-slate-500 font-medium">Revisa qué servicios se pagaron en cada mes. Los montos en <span className="text-rose-600 font-bold">L 0.00</span> indican meses sin pago registrado.</p>
+              </div>
+              <div className="flex flex-wrap gap-3 text-xs font-bold">
+                <div className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700">
+                  Servicios: <span className="font-mono">{serviceMatrix.totalServicesCount}</span>
+                </div>
+                <div className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  Pagados ({serviceMatrix.months[serviceMatrix.months.length - 1]?.shortLabel}): <span className="font-mono">{serviceMatrix.paidInRefMonthCount}</span>
+                </div>
+                <div className="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200">
+                  Sin pago ({serviceMatrix.months[serviceMatrix.months.length - 1]?.shortLabel}): <span className="font-mono">{serviceMatrix.unpaidInRefMonthCount}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-4 items-center">
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-500 font-bold">Propiedad:</span>
+                <select
+                  className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium"
+                  value={selectedServicePropCode}
+                  onChange={(e) => setSelectedServicePropCode(e.target.value)}
+                >
+                  <option value="ALL">Todas las Propiedades</option>
+                  {properties.map(p => (
+                    <option key={p.code} value={p.code}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-500 font-bold">Mes de referencia final:</span>
+                <select
+                  className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(parseInt(e.target.value))}
+                >
+                  {Array.from({ length: 12 }, (_, i) => (
+                    <option key={i} value={i}>
+                      {new Date(0, i).toLocaleDateString('es-ES', { month: 'long' }).toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium"
+                  value={selectedYear}
+                  onChange={(e) => setSelectedYear(parseInt(e.target.value))}
+                >
+                  {[2023, 2024, 2025, 2026, 2027, 2028].map(y => (
+                    <option key={y} value={y}>{y}</option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-600 cursor-pointer select-none ml-auto">
+                <input
+                  type="checkbox"
+                  checked={showOnlyUnpaidServices}
+                  onChange={(e) => setShowOnlyUnpaidServices(e.target.checked)}
+                  className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                Solo con meses en L 0.00
+              </label>
+
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showInactiveServices}
+                  onChange={(e) => setShowInactiveServices(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                Incluir inactivos
+              </label>
+            </div>
+          </div>
+
+          {/* Service Matrix Spreadsheet Table */}
+          {serviceMatrix.rows.length === 0 ? (
+            <div className="bg-slate-50 border border-slate-200 p-8 rounded-xl text-center text-slate-500 text-sm font-medium">
+              {showOnlyUnpaidServices
+                ? 'Todos los servicios filtrados tienen pagos registrados en los últimos 6 meses.'
+                : 'No se encontraron servicios para los filtros seleccionados.'}
+            </div>
+          ) : (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto p-1">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr>
+                    <th className="bg-[#FFEB3B] text-slate-900 border-2 border-slate-300 px-4 py-2.5 font-extrabold text-sm text-left uppercase w-72 min-w-[220px]">
+                      Servicio / Propiedad
+                    </th>
+                    {serviceMatrix.months.map((m, idx) => (
+                      <th key={idx} className="bg-[#FFEB3B] text-slate-900 border-2 border-slate-300 px-4 py-2.5 font-extrabold text-sm text-center capitalize min-w-[120px]">
+                        {m.shortLabel}
+                      </th>
+                    ))}
+                    <th className="bg-[#FFEB3B] text-slate-900 border-2 border-slate-300 px-4 py-2.5 font-extrabold text-sm text-right w-36 min-w-[130px] uppercase">
+                      Total
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {serviceMatrix.rows.map((row) => (
+                    <tr key={row.service.code} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="bg-[#00B0F0] text-white border-2 border-slate-300 px-4 py-2">
+                        <div className="font-extrabold text-sm uppercase leading-tight flex items-center justify-between gap-2">
+                          <span>{row.service.name}</span>
+                          {!row.service.active && (
+                            <span className="text-[9px] bg-slate-900/30 px-1.5 py-0.5 rounded font-bold uppercase">Inactivo</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-medium text-sky-50/90 mt-0.5">
+                          {row.propertyName} <span className="font-mono opacity-80">({row.service.code})</span>
+                        </div>
+                      </td>
+                      {row.monthlyValues.map((val, valIdx) => {
+                        const m = serviceMatrix.months[valIdx];
+                        const cellTxs = row.monthlyTxs[valIdx];
+                        const hasTx = cellTxs.length > 0 && val > 0;
+                        return (
+                          <td
+                            key={valIdx}
+                            onClick={() => {
+                              if (hasTx) {
+                                setViewingMonthDetails({
+                                  monthIndex: m.month,
+                                  monthName: `${row.service.name} - ${row.propertyName} (${m.label})`,
+                                  income: 0,
+                                  expense: val,
+                                  net: -val,
+                                  transactions: cellTxs
+                                });
+                              }
+                            }}
+                            title={hasTx ? `Clic para ver ${cellTxs.length} pago(s) de ${row.service.name} en ${m.label}` : `Sin pago registrado en ${m.label}`}
+                            className={`border border-slate-300 px-4 py-2.5 font-mono text-right text-sm transition-colors ${
+                              hasTx
+                                ? 'bg-white hover:bg-slate-100 cursor-pointer text-slate-900 underline decoration-slate-300 decoration-dotted underline-offset-4 font-semibold'
+                                : 'bg-rose-50 text-rose-600 font-bold'
+                            }`}
+                          >
+                            {formatMoney(val)}
+                          </td>
+                        );
+                      })}
+                      <td
+                        onClick={() => {
+                          if (row.rowTxs.length > 0) {
+                            setViewingMonthDetails({
+                              monthIndex: selectedMonth,
+                              monthName: `${row.service.name} - ${row.propertyName} (Últimos 6 meses)`,
+                              income: 0,
+                              expense: row.totalRow,
+                              net: -row.totalRow,
+                              transactions: row.rowTxs
+                            });
+                          }
+                        }}
+                        title={row.rowTxs.length > 0 ? `Clic para ver los ${row.rowTxs.length} pagos de los últimos 6 meses` : 'Sin pagos en los últimos 6 meses'}
+                        className={`border-2 border-slate-300 px-4 py-2.5 font-mono font-bold text-right text-sm transition-colors ${
+                          row.rowTxs.length > 0
+                            ? 'bg-slate-100/70 hover:bg-slate-200 cursor-pointer text-slate-950 underline decoration-slate-400 decoration-dotted'
+                            : 'bg-rose-50/70 text-rose-600'
+                        }`}
+                      >
+                        {formatMoney(row.totalRow)}
+                      </td>
+                    </tr>
+                  ))}
+                  <tr className="bg-[#ECEFF1] font-bold text-slate-900">
+                    <td className="border-2 border-slate-300 px-4 py-3 text-sm font-extrabold uppercase text-left bg-slate-200/90 text-slate-900">
+                      Total
+                    </td>
+                    {serviceMatrix.columnTotals.map((tot, idx) => (
+                      <td key={idx} className="border-2 border-slate-300 px-4 py-3 font-mono font-bold text-right text-sm bg-slate-200/40 text-slate-900">
+                        {formatMoney(tot)}
+                      </td>
+                    ))}
+                    <td className="border-2 border-slate-400 px-4 py-3 font-mono font-extrabold text-right text-base bg-slate-200 text-slate-950">
+                      {formatMoney(serviceMatrix.grandTotal)}
                     </td>
                   </tr>
                 </tbody>

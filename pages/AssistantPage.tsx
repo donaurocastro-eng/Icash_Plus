@@ -11,6 +11,7 @@ interface Message {
   role: 'user' | 'model';
   text: string;
   timestamp: Date;
+  isError?: boolean;
 }
 
 const AssistantPage: React.FC = () => {
@@ -61,7 +62,7 @@ const AssistantPage: React.FC = () => {
 
       const contextData = {
         currentDate: new Date().toISOString().split('T')[0],
-        accounts: accounts.map(a => ({ name: a.name, balance: a.initialBalance, currency: a.currency, type: a.type })),
+        accounts: accounts.map(a => ({ name: a.name, balance: a.currentBalance ?? a.initialBalance, currency: a.currency, type: a.type })),
         properties: properties.map(p => ({ name: p.name, value: p.value, currency: p.currency })),
         activeContracts: contracts.filter(c => c.status === 'ACTIVE').map(c => ({
             amount: c.amount, 
@@ -124,7 +125,7 @@ const AssistantPage: React.FC = () => {
         },
         body: JSON.stringify({
           message: userText,
-          history: [...messages, userMsg],
+          history: messages.filter(m => !m.isError),
           contextData
         })
       });
@@ -148,8 +149,9 @@ const AssistantPage: React.FC = () => {
       const errorMsg: Message = {
         id: Date.now().toString(),
         role: 'model',
-        text: `Error: ${err.message || 'Ocurrió un error al conectar con el asistente.'}`,
-        timestamp: new Date()
+        text: `${err.message || 'Ocurrió un error al conectar con el asistente.'}`,
+        timestamp: new Date(),
+        isError: true
       };
       setMessages(prev => [...prev, errorMsg]);
     } finally {
@@ -168,7 +170,7 @@ const AssistantPage: React.FC = () => {
           <div>
             <h2 className="font-bold text-slate-800">Asistente Financiero AI</h2>
             <p className="text-xs text-slate-500 flex items-center gap-1">
-              Potenciado por Gemini 3 Flash
+              Asistente inteligente de finanzas
               {initializing && <span className="animate-pulse"> (Iniciando...)</span>}
             </p>
           </div>
